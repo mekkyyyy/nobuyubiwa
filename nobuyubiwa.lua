@@ -7,11 +7,21 @@ local Workspace = game:GetService("Workspace")
 
 local player = Players.LocalPlayer
 
--- ▼ 攻撃設定（無制限・1秒間隔）
+-- ▼ 攻撃設定（無制限・確認でき次第即撃ち）
 local AIM_Y_OFFSET = 0.0
-local FIRE_INTERVAL = 1.0
+local FIRE_INTERVAL = 0.25
 local FIRE_DETECT_RANGE = math.huge
 local DEFAULT_FIRE_ENABLED = true
+
+-- ▼ 再ターゲット設定（1回撃ったら即次へ、6秒後に候補復活）
+local SHOT_SKIP_DURATION = 6.0
+
+-- ▼ 武器連携設定（GravityGun -> XShotgun -> GravityGun）
+local PRIMARY_WEAPON_NAME = "GravityGun"
+local SECONDARY_WEAPON_NAME = "XShotgun"
+local SECONDARY_EQUIP_DELAY = 0.12 -- XShotgun に持ち替えてから撃つまでの待機（秒）
+local RETURN_PRIMARY_DELAY = 0.08  -- XShotgun 発射後に GravityGun へ戻すまでの待機（秒）
+local EQUIP_RETRY_INTERVAL = 1.2
 
 -- ▼ 移動・浮遊設定（Anchorなし・壁抜け・YubiwaUnit優先）
 local MOVE_ENABLED_DEFAULT = true
@@ -24,10 +34,6 @@ local FLOAT_HEIGHT_STEP = 1.0
 local STOP_DISTANCE = 10.0
 local HOVER_STOP_DISTANCE = 14.0
 local USE_VELOCITY_PUSH = true
-
--- ▼ 自動装備設定
-local TARGET_WEAPON_NAME = "GravityGun"
-local EQUIP_RETRY_INTERVAL = 1.2
 
 -- ▼ 勝敗再戦・敗北チケット購入設定
 local BOSS_DIFFICULTY = "Yubiwa:Normal"
@@ -44,13 +50,14 @@ local MAX_QUEUE_RETRIES = 5
 
 local fireEnabled = DEFAULT_FIRE_ENABLED
 local moveEnabled = MOVE_ENABLED_DEFAULT
-local isGlobalPaused = false -- 全機能（再戦・チケット購入含む）の一時停止
+local isGlobalPaused = false
 local destroyed = false
 
 local pausedForQueue = false
 local isQueueSequenceRunning = false
 local lastQueueTriggerTime = 0
 local lastEquipTime = 0
+local isComboFiring = false -- 持ち替え〜XShotgun発射中にHeartbeatが装備を奪わないためのロック
 
 local isNoclipActive = false
 local savedCanCollide = {}
@@ -58,39 +65,41 @@ local hoverForce = nil
 local hoverAttachment = nil
 local moveLinearVelocity = nil
 
+-- [unitInstance] = 最後に撃った os.clock()
+local recentlyShotUnits = {}
+
 local function getRemotesFolder()
 	return ReplicatedStorage:FindFirstChild("Remotes")
 end
 
--- ▼ 一時停止対応の待機（途中で PAUSE / X されたら false を返す）
 local function waitIfActive(seconds)
 	local elapsed = 0
 	while elapsed < seconds do
 		if destroyed or isGlobalPaused then
 			return false
 		end
-		elapsed += task.wait(0.1)
+		elapsed += task.wait(0.05)
 	end
 	return not (destroyed or isGlobalPaused)
 end
 
--- ▼ GravityGun 自動装備
-local function pressKeyOne()
+-- ▼ 武器装備ヘルパー（キー指定フォールバック付き）
+local function pressKeyCode(keyCode)
 	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.One, false, game)
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
 		task.delay(0.05, function()
 			pcall(function()
-				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.One, false, game)
+				VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
 			end)
 		end)
 	end)
 end
 
-local function findTargetWeaponTool(container)
+local function findWeaponTool(container, targetName)
 	if not container then
 		return nil
 	end
-	local lowerTarget = string.lower(TARGET_WEAPON_NAME)
+	local lowerTarget = string.lower(targetName)
 	for _, item in ipairs(container:GetChildren()) do
 		if item:IsA("Tool") then
 			local lowerName = string.lower(item.Name)
@@ -102,37 +111,43 @@ local function findTargetWeaponTool(container)
 	return nil
 end
 
-local function isTargetWeaponEquipped(char)
+local function isWeaponEquipped(char, targetName)
 	if not char then
 		return false
 	end
-	return findTargetWeaponTool(char) ~= nil
+	return findWeaponTool(char, targetName) ~= nil
 end
 
-local function equipTargetWeapon(char, hum)
+local function equipWeapon(char, hum, targetName, fallbackKeyCode)
 	if not char then
-		return
+		return false
+	end
+	if isWeaponEquipped(char, targetName) then
+		return true
 	end
 	local backpack = player:FindFirstChildOfClass("Backpack")
-	local weapon = findTargetWeaponTool(backpack) or findTargetWeaponTool(char)
+	local weapon = findWeaponTool(backpack, targetName) or findWeaponTool(char, targetName)
 	if weapon and hum then
 		local ok = pcall(function()
 			hum:EquipTool(weapon)
 		end)
-		if ok and isTargetWeaponEquipped(char) then
-			return
+		if ok and isWeaponEquipped(char, targetName) then
+			return true
 		end
 	end
-	pressKeyOne()
+	if fallbackKeyCode then
+		pressKeyCode(fallbackKeyCode)
+	end
+	return isWeaponEquipped(char, targetName)
 end
 
-local function ensureWeaponEquipped(char, hum, now)
-	if not char or isGlobalPaused then
+local function ensurePrimaryWeaponEquipped(char, hum, now)
+	if not char or isGlobalPaused or isComboFiring then
 		return
 	end
-	if not isTargetWeaponEquipped(char) and (now - lastEquipTime >= EQUIP_RETRY_INTERVAL) then
+	if not isWeaponEquipped(char, PRIMARY_WEAPON_NAME) and (now - lastEquipTime >= EQUIP_RETRY_INTERVAL) then
 		lastEquipTime = now
-		equipTargetWeapon(char, hum)
+		equipWeapon(char, hum, PRIMARY_WEAPON_NAME, Enum.KeyCode.One)
 	end
 end
 
@@ -148,6 +163,24 @@ local function getRiderPart(enemy)
 		return rider
 	end
 	return nil
+end
+
+local function getBodyPartForShotgun(enemy)
+	if not enemy or not enemy.Parent then
+		return nil
+	end
+	local body = enemy:FindFirstChild("Yubiwa_Body", true)
+	if body and body:IsA("BasePart") then
+		return body
+	end
+	local rider = getRiderPart(enemy)
+	if rider then
+		return rider
+	end
+	if enemy:IsA("BasePart") then
+		return enemy
+	end
+	return enemy:FindFirstChildWhichIsA("BasePart", true)
 end
 
 local function getUnitMovePos(unit)
@@ -191,6 +224,18 @@ local function isEnemyAlive(enemy)
 	return getUnitMovePos(enemy) ~= nil
 end
 
+local function isOnSkipCooldown(unit, now)
+	local shotAt = recentlyShotUnits[unit]
+	if not shotAt then
+		return false
+	end
+	if (now - shotAt) >= SHOT_SKIP_DURATION then
+		recentlyShotUnits[unit] = nil
+		return false
+	end
+	return true
+end
+
 local function collectUnits()
 	local results = {}
 	local arenas = Workspace:FindFirstChild("Arenas")
@@ -221,19 +266,36 @@ local function collectUnits()
 	return results
 end
 
-local function findNearestUnitForMove(fromPos, maxRange)
+local function findNearestUnitForMove(fromPos, maxRange, now)
 	local candidates = collectUnits()
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
 	for _, unit in ipairs(candidates) do
-		local pos = getUnitMovePos(unit)
-		if pos then
-			local d = (fromPos - pos).Magnitude
-			if d <= bestDist then
-				bestDist = d
-				bestUnit = unit
-				bestPos = pos
+		if not isOnSkipCooldown(unit, now) then
+			local pos = getUnitMovePos(unit)
+			if pos then
+				local d = (fromPos - pos).Magnitude
+				if d <= bestDist then
+					bestDist = d
+					bestUnit = unit
+					bestPos = pos
+				end
+			end
+		end
+	end
+
+	if not bestUnit then
+		bestDist = maxRange or math.huge
+		for _, unit in ipairs(candidates) do
+			local pos = getUnitMovePos(unit)
+			if pos then
+				local d = (fromPos - pos).Magnitude
+				if d <= bestDist then
+					bestDist = d
+					bestUnit = unit
+					bestPos = pos
+				end
 			end
 		end
 	end
@@ -241,19 +303,21 @@ local function findNearestUnitForMove(fromPos, maxRange)
 	return bestUnit, bestPos
 end
 
-local function findNearestRiderForFire(fromPos, maxRange)
+local function findRiderForImmediateFire(fromPos, maxRange, now)
 	local candidates = collectUnits()
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
 	for _, unit in ipairs(candidates) do
-		local rider = getRiderPart(unit)
-		if rider then
-			local d = (fromPos - rider.Position).Magnitude
-			if d <= bestDist then
-				bestDist = d
-				bestUnit = unit
-				bestPos = rider.Position
+		if not isOnSkipCooldown(unit, now) then
+			local rider = getRiderPart(unit)
+			if rider then
+				local d = (fromPos - rider.Position).Magnitude
+				if d <= bestDist then
+					bestDist = d
+					bestUnit = unit
+					bestPos = rider.Position
+				end
 			end
 		end
 	end
@@ -278,6 +342,44 @@ local function fireGravityGunAtPos(root, targetPos)
 		weaponFire:FireServer({
 			[1] = diff.Unit,
 		})
+	end)
+end
+
+-- ▼ XShotgun 射撃（提示された outgoing 形式に準拠）
+local function fireXShotgunAtUnit(root, unit)
+	local remotes = getRemotesFolder()
+	local weaponFire = remotes and remotes:FindFirstChild("WeaponFire")
+	if not weaponFire or not weaponFire:IsA("RemoteEvent") then
+		return false
+	end
+
+	local hitPart = getBodyPartForShotgun(unit)
+	if not hitPart or not hitPart.Parent then
+		return false
+	end
+
+	local hitPos = hitPart.Position + Vector3.new(0, AIM_Y_OFFSET, 0)
+	local diff = hitPos - root.Position
+	if diff.Magnitude < 1e-4 then
+		return false
+	end
+
+	local dir = diff.Unit
+	local normal = -dir -- プレイヤー側へ向く簡易法線ベクトル
+	local localPos = hitPart.CFrame:PointToObjectSpace(hitPos)
+
+	return pcall(function()
+		weaponFire:FireServer(
+			{
+				[1] = dir,
+			},
+			{
+				["part"] = hitPart,
+				["n"] = normal,
+				["lp"] = localPos,
+				["pos"] = hitPos,
+			}
+		)
 	end)
 end
 
@@ -503,6 +605,7 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 	lastQueueTriggerTime = now
 	isQueueSequenceRunning = true
 	pausedForQueue = true
+	table.clear(recentlyShotUnits)
 
 	local char = player.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -549,6 +652,7 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 			completed = true
 		until true
 
+		table.clear(recentlyShotUnits)
 		pausedForQueue = false
 		isQueueSequenceRunning = false
 		if completed then
@@ -609,7 +713,6 @@ local function buildUI()
 	frame.Parent = gui
 	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
 
-	-- 1段目：FIRE / FLOAT / X
 	local fireBtn = Instance.new("TextButton")
 	fireBtn.Size = UDim2.new(0, 103, 0, 34)
 	fireBtn.Position = UDim2.new(0, 6, 0, 6)
@@ -639,7 +742,6 @@ local function buildUI()
 	closeBtn.Parent = frame
 	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
 
-	-- 2段目：全機能（再戦含む）一時停止ボタン
 	local pauseBtn = Instance.new("TextButton")
 	pauseBtn.Size = UDim2.new(1, -12, 0, 34)
 	pauseBtn.Position = UDim2.new(0, 6, 0, 46)
@@ -649,7 +751,6 @@ local function buildUI()
 	pauseBtn.Parent = frame
 	Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 7)
 
-	-- 3段目：浮遊高さ調整（- / HEIGHT表示 / +）
 	local heightLabel = Instance.new("TextLabel")
 	heightLabel.Size = UDim2.new(0, 148, 0, 32)
 	heightLabel.Position = UDim2.new(0, 56, 0, 86)
@@ -723,6 +824,7 @@ local function buildUI()
 		if isGlobalPaused then
 			pausedForQueue = false
 			isQueueSequenceRunning = false
+			isComboFiring = false
 			local char = player.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
 			local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -748,6 +850,7 @@ local function buildUI()
 		moveEnabled = false
 		pausedForQueue = false
 		isQueueSequenceRunning = false
+		isComboFiring = false
 		local char = player.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -791,7 +894,7 @@ RunService.Stepped:Connect(function()
 	applyNoclip(char, true)
 end)
 
--- 浮遊移動ループ（一番近い YubiwaUnit を倒すまで追い続ける）
+-- 浮遊移動ループ
 RunService.Heartbeat:Connect(function(dt)
 	if destroyed then
 		return
@@ -805,14 +908,14 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local now = os.clock()
-	ensureWeaponEquipped(char, hum, now)
+	ensurePrimaryWeaponEquipped(char, hum, now)
 
 	if not moveEnabled then
 		setMoveState(char, hum, root, false)
 		return
 	end
 
-	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE)
+	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE, now)
 	if not targetPos then
 		setMoveState(char, hum, root, false)
 		return
@@ -852,11 +955,11 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
--- 射撃ループ（一番近い Yubiwa_Rider を1秒間隔で撃ち続ける）
+-- 射撃ループ（GravityGun -> XShotgun -> GravityGun → 6秒スキップ）
 task.spawn(function()
 	while not destroyed do
 		task.wait(FIRE_INTERVAL)
-		if isGlobalPaused or pausedForQueue or not fireEnabled then
+		if isGlobalPaused or pausedForQueue or not fireEnabled or isComboFiring then
 			continue
 		end
 
@@ -868,11 +971,41 @@ task.spawn(function()
 		end
 
 		local now = os.clock()
-		ensureWeaponEquipped(char, hum, now)
+		local unit, riderPos = findRiderForImmediateFire(root.Position, FIRE_DETECT_RANGE, now)
+		if unit and riderPos then
+			isComboFiring = true
 
-		local _, riderPos = findNearestRiderForFire(root.Position, FIRE_DETECT_RANGE)
-		if riderPos then
-			fireGravityGunAtPos(root, riderPos)
+			-- 1. GravityGun を装備して発射
+			equipWeapon(char, hum, PRIMARY_WEAPON_NAME, Enum.KeyCode.One)
+			local firedPrimary = fireGravityGunAtPos(root, riderPos)
+
+			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射
+			if firedPrimary and waitIfActive(SECONDARY_EQUIP_DELAY) then
+				if isEnemyAlive(unit) then
+					char = player.Character
+					hum = char and char:FindFirstChildOfClass("Humanoid")
+					root = char and char:FindFirstChild("HumanoidRootPart")
+					if char and hum and root and hum.Health > 0 then
+						equipWeapon(char, hum, SECONDARY_WEAPON_NAME, Enum.KeyCode.Two)
+						fireXShotgunAtUnit(root, unit)
+					end
+				end
+			end
+
+			-- 3. 撃ち終わったら GravityGun に戻す
+			if waitIfActive(RETURN_PRIMARY_DELAY) then
+				char = player.Character
+				hum = char and char:FindFirstChildOfClass("Humanoid")
+				if char and hum and hum.Health > 0 then
+					equipWeapon(char, hum, PRIMARY_WEAPON_NAME, Enum.KeyCode.One)
+				end
+			end
+
+			if firedPrimary then
+				recentlyShotUnits[unit] = os.clock()
+			end
+			isComboFiring = false
 		end
 	end
 end)
+
