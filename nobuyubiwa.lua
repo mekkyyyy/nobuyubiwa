@@ -1,0 +1,878 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+
+-- ▼ 攻撃設定（無制限・1秒間隔）
+local AIM_Y_OFFSET = 0.0
+local FIRE_INTERVAL = 1.0
+local FIRE_DETECT_RANGE = math.huge
+local DEFAULT_FIRE_ENABLED = true
+
+-- ▼ 移動・浮遊設定（Anchorなし・壁抜け・YubiwaUnit優先）
+local MOVE_ENABLED_DEFAULT = true
+local MOVE_DETECT_RANGE = math.huge
+local MOVE_SPEED = 22.8
+local FLOAT_HEIGHT = 7.0
+local MIN_FLOAT_HEIGHT = 0.0
+local MAX_FLOAT_HEIGHT = 40.0
+local FLOAT_HEIGHT_STEP = 1.0
+local STOP_DISTANCE = 10.0
+local HOVER_STOP_DISTANCE = 14.0
+local USE_VELOCITY_PUSH = true
+
+-- ▼ 自動装備設定
+local TARGET_WEAPON_NAME = "GravityGun"
+local EQUIP_RETRY_INTERVAL = 1.2
+
+-- ▼ 勝敗再戦・敗北チケット購入設定
+local BOSS_DIFFICULTY = "Yubiwa:Normal"
+local BUY_RESET_GUARD_DELAY = 7.0
+local BOSS_SELECT_DELAY = 2.0
+local ALTERNATE_INTERVAL = 0.7
+local ALTERNATE_MAX_TRIES = 20
+local READY_AFTER_SUCCESS = 1.0
+local GO_AFTER_READY = 14.0
+local RESUME_AFTER_GO = 5.0
+local QUEUE_TRIGGER_DEBOUNCE = 3.0
+local QUEUE_RETRY_INTERVAL = 1.0
+local MAX_QUEUE_RETRIES = 5
+
+local fireEnabled = DEFAULT_FIRE_ENABLED
+local moveEnabled = MOVE_ENABLED_DEFAULT
+local isGlobalPaused = false -- 全機能（再戦・チケット購入含む）の一時停止
+local destroyed = false
+
+local pausedForQueue = false
+local isQueueSequenceRunning = false
+local lastQueueTriggerTime = 0
+local lastEquipTime = 0
+
+local isNoclipActive = false
+local savedCanCollide = {}
+local hoverForce = nil
+local hoverAttachment = nil
+local moveLinearVelocity = nil
+
+local function getRemotesFolder()
+	return ReplicatedStorage:FindFirstChild("Remotes")
+end
+
+-- ▼ 一時停止対応の待機（途中で PAUSE / X されたら false を返す）
+local function waitIfActive(seconds)
+	local elapsed = 0
+	while elapsed < seconds do
+		if destroyed or isGlobalPaused then
+			return false
+		end
+		elapsed += task.wait(0.1)
+	end
+	return not (destroyed or isGlobalPaused)
+end
+
+-- ▼ GravityGun 自動装備
+local function pressKeyOne()
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.One, false, game)
+		task.delay(0.05, function()
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.One, false, game)
+			end)
+		end)
+	end)
+end
+
+local function findTargetWeaponTool(container)
+	if not container then
+		return nil
+	end
+	local lowerTarget = string.lower(TARGET_WEAPON_NAME)
+	for _, item in ipairs(container:GetChildren()) do
+		if item:IsA("Tool") then
+			local lowerName = string.lower(item.Name)
+			if lowerName == lowerTarget or string.find(lowerName, lowerTarget, 1, true) then
+				return item
+			end
+		end
+	end
+	return nil
+end
+
+local function isTargetWeaponEquipped(char)
+	if not char then
+		return false
+	end
+	return findTargetWeaponTool(char) ~= nil
+end
+
+local function equipTargetWeapon(char, hum)
+	if not char then
+		return
+	end
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	local weapon = findTargetWeaponTool(backpack) or findTargetWeaponTool(char)
+	if weapon and hum then
+		local ok = pcall(function()
+			hum:EquipTool(weapon)
+		end)
+		if ok and isTargetWeaponEquipped(char) then
+			return
+		end
+	end
+	pressKeyOne()
+end
+
+local function ensureWeaponEquipped(char, hum, now)
+	if not char or isGlobalPaused then
+		return
+	end
+	if not isTargetWeaponEquipped(char) and (now - lastEquipTime >= EQUIP_RETRY_INTERVAL) then
+		lastEquipTime = now
+		equipTargetWeapon(char, hum)
+	end
+end
+
+local function getRiderPart(enemy)
+	if not enemy or not enemy.Parent then
+		return nil
+	end
+	if enemy.Name == "Yubiwa_Rider" and enemy:IsA("BasePart") then
+		return enemy
+	end
+	local rider = enemy:FindFirstChild("Yubiwa_Rider", true)
+	if rider and rider:IsA("BasePart") then
+		return rider
+	end
+	return nil
+end
+
+local function getUnitMovePos(unit)
+	if not unit or not unit.Parent then
+		return nil
+	end
+	if unit:IsA("BasePart") then
+		return unit.Position
+	end
+	if unit:IsA("Model") then
+		local ok, pivot = pcall(function()
+			return unit:GetPivot()
+		end)
+		if ok and pivot then
+			return pivot.Position
+		end
+		local primary = unit.PrimaryPart or unit:FindFirstChildWhichIsA("BasePart", true)
+		if primary then
+			return primary.Position
+		end
+	end
+	local rider = getRiderPart(unit)
+	return rider and rider.Position or nil
+end
+
+local function isEnemyAlive(enemy)
+	if not enemy or not enemy.Parent then
+		return false
+	end
+	local hum = enemy:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	local hpAttr = enemy:GetAttribute("Health") or enemy:GetAttribute("HP") or enemy:GetAttribute("CurrentHP")
+	if typeof(hpAttr) == "number" and hpAttr <= 0 then
+		return false
+	end
+	if enemy:GetAttribute("Dead") == true or enemy:GetAttribute("IsDead") == true then
+		return false
+	end
+	return getUnitMovePos(enemy) ~= nil
+end
+
+local function collectUnits()
+	local results = {}
+	local arenas = Workspace:FindFirstChild("Arenas")
+	if arenas then
+		for _, arena in ipairs(arenas:GetChildren()) do
+			local units = arena:FindFirstChild("YubiwaUnits")
+			if units then
+				for _, unit in ipairs(units:GetChildren()) do
+					if isEnemyAlive(unit) then
+						table.insert(results, unit)
+					end
+				end
+			end
+		end
+	end
+
+	if #results == 0 then
+		for _, desc in ipairs(Workspace:GetDescendants()) do
+			if desc.Name == "Yubiwa_Rider" and desc:IsA("BasePart") then
+				local unit = desc.Parent
+				if unit and isEnemyAlive(unit) then
+					table.insert(results, unit)
+				end
+			end
+		end
+	end
+
+	return results
+end
+
+local function findNearestUnitForMove(fromPos, maxRange)
+	local candidates = collectUnits()
+	local bestUnit, bestPos = nil, nil
+	local bestDist = maxRange or math.huge
+
+	for _, unit in ipairs(candidates) do
+		local pos = getUnitMovePos(unit)
+		if pos then
+			local d = (fromPos - pos).Magnitude
+			if d <= bestDist then
+				bestDist = d
+				bestUnit = unit
+				bestPos = pos
+			end
+		end
+	end
+
+	return bestUnit, bestPos
+end
+
+local function findNearestRiderForFire(fromPos, maxRange)
+	local candidates = collectUnits()
+	local bestUnit, bestPos = nil, nil
+	local bestDist = maxRange or math.huge
+
+	for _, unit in ipairs(candidates) do
+		local rider = getRiderPart(unit)
+		if rider then
+			local d = (fromPos - rider.Position).Magnitude
+			if d <= bestDist then
+				bestDist = d
+				bestUnit = unit
+				bestPos = rider.Position
+			end
+		end
+	end
+
+	return bestUnit, bestPos
+end
+
+local function fireGravityGunAtPos(root, targetPos)
+	local remotes = getRemotesFolder()
+	local weaponFire = remotes and remotes:FindFirstChild("WeaponFire")
+	if not weaponFire or not weaponFire:IsA("RemoteEvent") then
+		return false
+	end
+
+	local aimPos = targetPos + Vector3.new(0, AIM_Y_OFFSET, 0)
+	local diff = aimPos - root.Position
+	if diff.Magnitude < 1e-4 then
+		return false
+	end
+
+	return pcall(function()
+		weaponFire:FireServer({
+			[1] = diff.Unit,
+		})
+	end)
+end
+
+local function clearHoverConstraints()
+	if moveLinearVelocity then
+		moveLinearVelocity:Destroy()
+		moveLinearVelocity = nil
+	end
+	if hoverForce then
+		hoverForce:Destroy()
+		hoverForce = nil
+	end
+	if hoverAttachment then
+		hoverAttachment:Destroy()
+		hoverAttachment = nil
+	end
+end
+
+local function ensureHoverConstraints(char, root)
+	if not char or not root then
+		return
+	end
+	if hoverForce and hoverForce.Parent == root and hoverAttachment and hoverAttachment.Parent == root then
+		return
+	end
+	clearHoverConstraints()
+
+	local att = Instance.new("Attachment")
+	att.Name = "AutoHoverAttachment"
+	att.Parent = root
+
+	local vf = Instance.new("VectorForce")
+	vf.Name = "AutoHoverForce"
+	vf.Attachment0 = att
+	vf.ApplyAtCenterOfMass = true
+	vf.RelativeTo = Enum.ActuatorRelativeTo.World
+	vf.Parent = root
+
+	local lv = Instance.new("LinearVelocity")
+	lv.Name = "AutoHoverVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	lv.MaxForce = 1e5
+	lv.VectorVelocity = Vector3.zero
+	lv.Enabled = USE_VELOCITY_PUSH
+	lv.Parent = root
+
+	hoverAttachment = att
+	hoverForce = vf
+	moveLinearVelocity = lv
+
+	local totalMass = 0
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") and not desc.Massless then
+			totalMass += desc:GetMass()
+		end
+	end
+	vf.Force = Vector3.new(0, totalMass * Workspace.Gravity, 0)
+end
+
+local function applyNoclip(char, active)
+	if not char then
+		return
+	end
+	if active then
+		for _, desc in ipairs(char:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				if savedCanCollide[desc] == nil then
+					savedCanCollide[desc] = desc.CanCollide
+				end
+				if desc.CanCollide then
+					desc.CanCollide = false
+				end
+			end
+		end
+	else
+		for part, orig in pairs(savedCanCollide) do
+			if part and part.Parent and part:IsA("BasePart") then
+				part.CanCollide = orig
+			end
+		end
+		table.clear(savedCanCollide)
+	end
+end
+
+local function setMoveState(char, hum, root, active)
+	if active then
+		isNoclipActive = true
+		if root then
+			root.Anchored = false
+			ensureHoverConstraints(char, root)
+		end
+		if hum then
+			hum.PlatformStand = true
+		end
+		applyNoclip(char, true)
+	else
+		isNoclipActive = false
+		clearHoverConstraints()
+		if root then
+			root.Anchored = false
+			root.AssemblyAngularVelocity = Vector3.zero
+		end
+		if hum and hum.PlatformStand then
+			hum.PlatformStand = false
+		end
+		if next(savedCanCollide) ~= nil then
+			applyNoclip(char, false)
+		end
+	end
+end
+
+-- ▼ 勝敗再戦・敗北チケット購入
+local function isSuccessResponse(ok, res)
+	if not ok then
+		return false
+	end
+	if res == false or res == nil then
+		return false
+	end
+	return true
+end
+
+local function invokeQueueOnce(argsList)
+	if destroyed or isGlobalPaused then
+		return false, "paused"
+	end
+	local remotes = getRemotesFolder()
+	local queueRequest = remotes and remotes:FindFirstChild("QueueRequest")
+	if not queueRequest then
+		warn("[Queue] QueueRequest が見つからないよ")
+		return false, "missing_remote"
+	end
+	if queueRequest:IsA("RemoteFunction") then
+		return pcall(function()
+			return queueRequest:InvokeServer(table.unpack(argsList))
+		end)
+	elseif queueRequest:IsA("RemoteEvent") then
+		local ok, err = pcall(function()
+			queueRequest:FireServer(table.unpack(argsList))
+		end)
+		return ok, err
+	end
+	return false, "invalid_class"
+end
+
+local function invokeBossOrRematchAlternating()
+	for i = 1, ALTERNATE_MAX_TRIES do
+		if destroyed or isGlobalPaused then
+			return false
+		end
+		local isBossTurn = (i % 2 == 1)
+		local label = isBossTurn and ("boss, " .. BOSS_DIFFICULTY) or "rematch"
+		local args = isBossTurn and { "boss", BOSS_DIFFICULTY } or { "rematch" }
+
+		local ok, res = invokeQueueOnce(args)
+		print(string.format("[Queue] 交互送信 %s (試行 %d/%d) -> ok=%s, res=%s", label, i, ALTERNATE_MAX_TRIES, tostring(ok), tostring(res)))
+
+		if isSuccessResponse(ok, res) then
+			print(string.format("[Queue] %s が成功！ready へ進みます", label))
+			return true
+		end
+
+		if i < ALTERNATE_MAX_TRIES then
+			if not waitIfActive(ALTERNATE_INTERVAL) then
+				return false
+			end
+		end
+	end
+
+	warn("[Queue] 交互送信が上限まで成功しなかったよ")
+	return false
+end
+
+local function invokeQueueUntilSuccess(label, argsList)
+	for attempt = 1, MAX_QUEUE_RETRIES do
+		if destroyed or isGlobalPaused then
+			return false
+		end
+		local ok, res = invokeQueueOnce(argsList)
+		print(string.format("[Queue] %s (試行 %d/%d) -> ok=%s, res=%s", label, attempt, MAX_QUEUE_RETRIES, tostring(ok), tostring(res)))
+
+		if isSuccessResponse(ok, res) then
+			return true
+		end
+
+		if attempt < MAX_QUEUE_RETRIES then
+			if not waitIfActive(QUEUE_RETRY_INTERVAL) then
+				return false
+			end
+		end
+	end
+
+	warn(string.format("[Queue] %s が上限（%d回）まで成功しなかったよ", label, MAX_QUEUE_RETRIES))
+	return false
+end
+
+local function buyResetGuard()
+	if destroyed or isGlobalPaused then
+		return
+	end
+	local remotes = getRemotesFolder()
+	local shopRequest = remotes and remotes:FindFirstChild("ShopRequest")
+	if not shopRequest or not shopRequest:IsA("RemoteFunction") then
+		warn("[Shop] ShopRequest が見つからないよ")
+		return
+	end
+	local ok, res = pcall(function()
+		return shopRequest:InvokeServer("buyResetGuard")
+	end)
+	print(string.format("[Shop] buyResetGuard -> ok=%s, res=%s", tostring(ok), tostring(res)))
+end
+
+local function startPostMatchQueueSequence(sourceName, reasonData)
+	if destroyed or isGlobalPaused then
+		return
+	end
+	local now = os.clock()
+	if isQueueSequenceRunning or (now - lastQueueTriggerTime < QUEUE_TRIGGER_DEBOUNCE) then
+		return
+	end
+	lastQueueTriggerTime = now
+	isQueueSequenceRunning = true
+	pausedForQueue = true
+
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	setMoveState(char, hum, root, false)
+
+	local reasonText = ""
+	if typeof(reasonData) == "table" and reasonData.Reason then
+		reasonText = tostring(reasonData.Reason)
+	elseif typeof(reasonData) == "string" then
+		reasonText = reasonData
+	end
+
+	if sourceName == "WeaponDropFx" then
+		print(string.format("[Shop] 敗北検知 → %.0f秒後に buyResetGuard を送信します", BUY_RESET_GUARD_DELAY))
+		task.spawn(function()
+			if waitIfActive(BUY_RESET_GUARD_DELAY) then
+				buyResetGuard()
+			end
+		end)
+	end
+
+	print(string.format("[Queue] %s 受信 (%s)：一時停止 → %.0f秒後に %s / rematch 交互送信開始", sourceName, reasonText, BOSS_SELECT_DELAY, BOSS_DIFFICULTY))
+
+	task.spawn(function()
+		local completed = false
+		repeat
+			if not waitIfActive(BOSS_SELECT_DELAY) then
+				break
+			end
+			invokeBossOrRematchAlternating()
+			if not waitIfActive(READY_AFTER_SUCCESS) then
+				break
+			end
+			invokeQueueUntilSuccess("ready", { "ready", true })
+			if not waitIfActive(GO_AFTER_READY) then
+				break
+			end
+			invokeQueueUntilSuccess("go", { "go", true })
+			print(string.format("[Queue] go 送信完了 → %.0f秒後に再開", RESUME_AFTER_GO))
+			if not waitIfActive(RESUME_AFTER_GO) then
+				break
+			end
+			completed = true
+		until true
+
+		pausedForQueue = false
+		isQueueSequenceRunning = false
+		if completed then
+			print("[Queue] ゆびわファーム再開！")
+		else
+			print("[Queue] 一時停止／終了のため再戦シーケンスを中断しました")
+		end
+	end)
+end
+
+-- LevelEvent / WeaponDropFx 監視
+task.spawn(function()
+	local remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+	if not remotes then
+		warn("[Queue] Remotes が見つからなかったよ")
+		return
+	end
+
+	local levelEvent = remotes:WaitForChild("LevelEvent", 15)
+	if levelEvent and levelEvent:IsA("RemoteEvent") then
+		levelEvent.OnClientEvent:Connect(function(data)
+			startPostMatchQueueSequence("LevelEvent", data)
+		end)
+		print("[Queue] LevelEvent 監視開始")
+	end
+
+	local weaponDropFx = remotes:WaitForChild("WeaponDropFx", 15)
+	if weaponDropFx and weaponDropFx:IsA("RemoteEvent") then
+		weaponDropFx.OnClientEvent:Connect(function(action)
+			if action == "drop" then
+				startPostMatchQueueSequence("WeaponDropFx", "defeat_drop")
+			end
+		end)
+		print("[Queue] WeaponDropFx 監視開始（敗北ドロップ検知）")
+	end
+end)
+
+local function buildUI()
+	local parentGui = player:FindFirstChildOfClass("PlayerGui")
+	if not parentGui then
+		return
+	end
+	local old = parentGui:FindFirstChild("YubiwaRiderFloatUI")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "YubiwaRiderFloatUI"
+	gui.ResetOnSpawn = false
+	gui.Parent = parentGui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 260, 0, 126)
+	frame.Position = UDim2.new(0, 20, 0.5, -63)
+	frame.BackgroundColor3 = Color3.fromRGB(22, 25, 32)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+	-- 1段目：FIRE / FLOAT / X
+	local fireBtn = Instance.new("TextButton")
+	fireBtn.Size = UDim2.new(0, 103, 0, 34)
+	fireBtn.Position = UDim2.new(0, 6, 0, 6)
+	fireBtn.BorderSizePixel = 0
+	fireBtn.Font = Enum.Font.GothamBold
+	fireBtn.TextSize = 11
+	fireBtn.Parent = frame
+	Instance.new("UICorner", fireBtn).CornerRadius = UDim.new(0, 7)
+
+	local moveBtn = Instance.new("TextButton")
+	moveBtn.Size = UDim2.new(0, 109, 0, 34)
+	moveBtn.Position = UDim2.new(0, 114, 0, 6)
+	moveBtn.BorderSizePixel = 0
+	moveBtn.Font = Enum.Font.GothamBold
+	moveBtn.TextSize = 11
+	moveBtn.Parent = frame
+	Instance.new("UICorner", moveBtn).CornerRadius = UDim.new(0, 7)
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 26, 0, 34)
+	closeBtn.Position = UDim2.new(1, -32, 0, 6)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(145, 48, 56)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 13
+	closeBtn.Parent = frame
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
+
+	-- 2段目：全機能（再戦含む）一時停止ボタン
+	local pauseBtn = Instance.new("TextButton")
+	pauseBtn.Size = UDim2.new(1, -12, 0, 34)
+	pauseBtn.Position = UDim2.new(0, 6, 0, 46)
+	pauseBtn.BorderSizePixel = 0
+	pauseBtn.Font = Enum.Font.GothamBold
+	pauseBtn.TextSize = 12
+	pauseBtn.Parent = frame
+	Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 7)
+
+	-- 3段目：浮遊高さ調整（- / HEIGHT表示 / +）
+	local heightLabel = Instance.new("TextLabel")
+	heightLabel.Size = UDim2.new(0, 148, 0, 32)
+	heightLabel.Position = UDim2.new(0, 56, 0, 86)
+	heightLabel.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+	heightLabel.BorderSizePixel = 0
+	heightLabel.TextColor3 = Color3.fromRGB(230, 236, 245)
+	heightLabel.Font = Enum.Font.GothamBold
+	heightLabel.TextSize = 12
+	heightLabel.Parent = frame
+	Instance.new("UICorner", heightLabel).CornerRadius = UDim.new(0, 7)
+
+	local downBtn = Instance.new("TextButton")
+	downBtn.Size = UDim2.new(0, 44, 0, 32)
+	downBtn.Position = UDim2.new(0, 6, 0, 86)
+	downBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	downBtn.BorderSizePixel = 0
+	downBtn.Text = "-"
+	downBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	downBtn.Font = Enum.Font.GothamBold
+	downBtn.TextSize = 16
+	downBtn.Parent = frame
+	Instance.new("UICorner", downBtn).CornerRadius = UDim.new(0, 7)
+
+	local upBtn = Instance.new("TextButton")
+	upBtn.Size = UDim2.new(0, 44, 0, 32)
+	upBtn.Position = UDim2.new(1, -50, 0, 86)
+	upBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	upBtn.BorderSizePixel = 0
+	upBtn.Text = "+"
+	upBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	upBtn.Font = Enum.Font.GothamBold
+	upBtn.TextSize = 16
+	upBtn.Parent = frame
+	Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 7)
+
+	local function refresh()
+		fireBtn.Text = fireEnabled and "FIRE : ON" or "FIRE : OFF"
+		fireBtn.BackgroundColor3 = fireEnabled and Color3.fromRGB(36, 118, 84) or Color3.fromRGB(62, 66, 78)
+		fireBtn.TextColor3 = fireEnabled and Color3.fromRGB(235, 255, 245) or Color3.fromRGB(190, 195, 205)
+
+		moveBtn.Text = moveEnabled and "FLOAT : ON" or "FLOAT : OFF"
+		moveBtn.BackgroundColor3 = moveEnabled and Color3.fromRGB(42, 96, 156) or Color3.fromRGB(62, 66, 78)
+		moveBtn.TextColor3 = moveEnabled and Color3.fromRGB(235, 246, 255) or Color3.fromRGB(190, 195, 205)
+
+		pauseBtn.Text = isGlobalPaused and "ALL PAUSE : ON (停止中)" or "ALL PAUSE : OFF (稼働中)"
+		pauseBtn.BackgroundColor3 = isGlobalPaused and Color3.fromRGB(184, 108, 32) or Color3.fromRGB(52, 58, 70)
+		pauseBtn.TextColor3 = isGlobalPaused and Color3.fromRGB(255, 248, 232) or Color3.fromRGB(210, 216, 228)
+
+		heightLabel.Text = string.format("HEIGHT : %.1f", FLOAT_HEIGHT)
+	end
+	refresh()
+
+	fireBtn.MouseButton1Click:Connect(function()
+		fireEnabled = not fireEnabled
+		refresh()
+	end)
+
+	moveBtn.MouseButton1Click:Connect(function()
+		moveEnabled = not moveEnabled
+		if not moveEnabled then
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			setMoveState(char, hum, root, false)
+		end
+		refresh()
+	end)
+
+	pauseBtn.MouseButton1Click:Connect(function()
+		isGlobalPaused = not isGlobalPaused
+		if isGlobalPaused then
+			pausedForQueue = false
+			isQueueSequenceRunning = false
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			setMoveState(char, hum, root, false)
+		end
+		refresh()
+	end)
+
+	downBtn.MouseButton1Click:Connect(function()
+		FLOAT_HEIGHT = math.max(MIN_FLOAT_HEIGHT, FLOAT_HEIGHT - FLOAT_HEIGHT_STEP)
+		refresh()
+	end)
+
+	upBtn.MouseButton1Click:Connect(function()
+		FLOAT_HEIGHT = math.min(MAX_FLOAT_HEIGHT, FLOAT_HEIGHT + FLOAT_HEIGHT_STEP)
+		refresh()
+	end)
+
+	closeBtn.MouseButton1Click:Connect(function()
+		destroyed = true
+		isGlobalPaused = true
+		fireEnabled = false
+		moveEnabled = false
+		pausedForQueue = false
+		isQueueSequenceRunning = false
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		setMoveState(char, hum, root, false)
+		gui:Destroy()
+	end)
+
+	local dragging, dragStart, startPos
+	frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+end
+
+buildUI()
+
+-- 物理ステップ直前に壁抜け維持
+RunService.Stepped:Connect(function()
+	if destroyed or isGlobalPaused or pausedForQueue or not moveEnabled or not isNoclipActive then
+		return
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then
+		return
+	end
+	applyNoclip(char, true)
+end)
+
+-- 浮遊移動ループ（一番近い YubiwaUnit を倒すまで追い続ける）
+RunService.Heartbeat:Connect(function(dt)
+	if destroyed then
+		return
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if isGlobalPaused or pausedForQueue or not char or not hum or not root or hum.Health <= 0 then
+		setMoveState(char, hum, root, false)
+		return
+	end
+
+	local now = os.clock()
+	ensureWeaponEquipped(char, hum, now)
+
+	if not moveEnabled then
+		setMoveState(char, hum, root, false)
+		return
+	end
+
+	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE)
+	if not targetPos then
+		setMoveState(char, hum, root, false)
+		return
+	end
+
+	setMoveState(char, hum, root, true)
+	ensureHoverConstraints(char, root)
+
+	local goalPos = Vector3.new(targetPos.X, targetPos.Y + FLOAT_HEIGHT, targetPos.Z)
+	local flatDist = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+
+	if flatDist > STOP_DISTANCE then
+		local delta = goalPos - root.Position
+		local dist = delta.Magnitude
+		if dist > 0.05 then
+			local step = math.min(dist, MOVE_SPEED * dt)
+			local nextPos = root.Position + delta.Unit * step
+			local lookAtPos = Vector3.new(targetPos.X, nextPos.Y, targetPos.Z)
+			root.CFrame = CFrame.lookAt(nextPos, lookAtPos)
+			local pushVel = delta.Unit * math.min(dist * 3, MOVE_SPEED)
+			root.AssemblyLinearVelocity = pushVel
+			if moveLinearVelocity then
+				moveLinearVelocity.Enabled = true
+				moveLinearVelocity.VectorVelocity = pushVel
+			end
+		end
+	else
+		local lookAtPos = Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
+		root.CFrame = CFrame.lookAt(root.Position, lookAtPos)
+		if moveLinearVelocity then
+			if flatDist < HOVER_STOP_DISTANCE * 0.5 then
+				moveLinearVelocity.VectorVelocity = moveLinearVelocity.VectorVelocity * 0.5
+			else
+				moveLinearVelocity.VectorVelocity = Vector3.zero
+			end
+		end
+	end
+end)
+
+-- 射撃ループ（一番近い Yubiwa_Rider を1秒間隔で撃ち続ける）
+task.spawn(function()
+	while not destroyed do
+		task.wait(FIRE_INTERVAL)
+		if isGlobalPaused or pausedForQueue or not fireEnabled then
+			continue
+		end
+
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not char or not hum or not root or hum.Health <= 0 then
+			continue
+		end
+
+		local now = os.clock()
+		ensureWeaponEquipped(char, hum, now)
+
+		local _, riderPos = findNearestRiderForFire(root.Position, FIRE_DETECT_RANGE)
+		if riderPos then
+			fireGravityGunAtPos(root, riderPos)
+		end
+	end
+end)
