@@ -26,7 +26,7 @@ local EQUIP_RETRY_INTERVAL = 1.2
 -- ▼ 移動・浮遊設定（Anchorなし・壁抜け・YubiwaUnit優先）
 local MOVE_ENABLED_DEFAULT = true
 local MOVE_DETECT_RANGE = math.huge
-local MOVE_SPEED = 22.8
+local MOVE_SPEED = 18.8
 local FLOAT_HEIGHT = 7.0
 local MIN_FLOAT_HEIGHT = 0.0
 local MAX_FLOAT_HEIGHT = 40.0
