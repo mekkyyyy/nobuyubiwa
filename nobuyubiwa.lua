@@ -17,17 +17,14 @@ local DEFAULT_FIRE_ENABLED = true
 local SELF_FIRE_ENABLE_DELAY = 50.0 -- 有効になるまでの秒数
 local SELF_FIRE_DISTANCE = 15.0     -- この距離以内に敵がいるときに自分の足元(真下)へ撃つ
 
--- ▼ 再ターゲット設定（1回撃ったら即次へ、2秒後に候補復活）
-local SHOT_SKIP_DURATION = 2.0
-
--- ▼ 武器連携設定（GravityGun -> XShotgun -> GravityGun）
+-- ▼ 武器連携設定（GravityGun -> XShotgun -> GravityGun：約1秒サイクル）
 local PRIMARY_WEAPON_NAME = "GravityGun"
 local SECONDARY_WEAPON_NAME = "XShotgun"
-local SECONDARY_EQUIP_DELAY = 0.12 -- XShotgun に持ち替えてから撃つまでの待機（秒）
-local RETURN_PRIMARY_DELAY = 0.08  -- XShotgun 発射後に GravityGun へ戻すまでの待機（秒）
+local SECONDARY_EQUIP_DELAY = 0.45 -- XShotgun に持ち替えてから撃つまでの待機（秒）
+local RETURN_PRIMARY_DELAY = 0.35  -- XShotgun 発射後に GravityGun へ戻すまでの待機（秒）
 local EQUIP_RETRY_INTERVAL = 1.2
 
--- ▼ 移動・浮遊設定（Anchorなし・壁抜け・YubiwaUnit優先）
+-- ▼ 移動・浮遊・一定距離キープ設定（Anchorなし・壁抜け・YubiwaUnit優先）
 local MOVE_ENABLED_DEFAULT = true
 local MOVE_DETECT_RANGE = math.huge
 local MOVE_SPEED = 18.8
@@ -35,8 +32,12 @@ local FLOAT_HEIGHT = 7.0
 local MIN_FLOAT_HEIGHT = 0.0
 local MAX_FLOAT_HEIGHT = 40.0
 local FLOAT_HEIGHT_STEP = 1.0
-local STOP_DISTANCE = 10.0
-local HOVER_STOP_DISTANCE = 14.0
+
+local KEEP_DISTANCE = 15.0          -- Yubiwa と保つ目標水平距離
+local MIN_KEEP_DISTANCE = 0.0
+local MAX_KEEP_DISTANCE = 140.0
+local KEEP_DISTANCE_STEP = 5.0
+local KEEP_DISTANCE_TOLERANCE = 2.0 -- この誤差範囲内なら停止してホバー維持
 local USE_VELOCITY_PUSH = true
 
 -- ▼ 勝敗再戦・敗北チケット購入設定
@@ -69,9 +70,6 @@ local savedCanCollide = {}
 local hoverForce = nil
 local hoverAttachment = nil
 local moveLinearVelocity = nil
-
--- [unitInstance] = 最後に撃った os.clock()
-local recentlyShotUnits = {}
 
 local function getRemotesFolder()
 	return ReplicatedStorage:FindFirstChild("Remotes")
@@ -215,6 +213,16 @@ local function isEnemyAlive(enemy)
 	if not enemy or not enemy.Parent then
 		return false
 	end
+
+	-- ▼ 確定した死亡判定（BossHP <= 0 または Action == "Down"）
+	local bossHP = enemy:GetAttribute("BossHP")
+	if typeof(bossHP) == "number" and bossHP <= 0 then
+		return false
+	end
+	if enemy:GetAttribute("Action") == "Down" then
+		return false
+	end
+
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
 	if hum and hum.Health <= 0 then
 		return false
@@ -229,16 +237,8 @@ local function isEnemyAlive(enemy)
 	return getUnitMovePos(enemy) ~= nil
 end
 
-local function isOnSkipCooldown(unit, now)
-	local shotAt = recentlyShotUnits[unit]
-	if not shotAt then
-		return false
-	end
-	if (now - shotAt) >= SHOT_SKIP_DURATION then
-		recentlyShotUnits[unit] = nil
-		return false
-	end
-	return true
+local function flatDistXZ(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
 local function collectUnits()
@@ -271,36 +271,19 @@ local function collectUnits()
 	return results
 end
 
-local function findNearestUnitForMove(fromPos, maxRange, now)
+local function findNearestUnitForMove(fromPos, maxRange)
 	local candidates = collectUnits()
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
 	for _, unit in ipairs(candidates) do
-		if not isOnSkipCooldown(unit, now) then
-			local pos = getUnitMovePos(unit)
-			if pos then
-				local d = (fromPos - pos).Magnitude
-				if d <= bestDist then
-					bestDist = d
-					bestUnit = unit
-					bestPos = pos
-				end
-			end
-		end
-	end
-
-	if not bestUnit then
-		bestDist = maxRange or math.huge
-		for _, unit in ipairs(candidates) do
-			local pos = getUnitMovePos(unit)
-			if pos then
-				local d = (fromPos - pos).Magnitude
-				if d <= bestDist then
-					bestDist = d
-					bestUnit = unit
-					bestPos = pos
-				end
+		local pos = getUnitMovePos(unit)
+		if pos then
+			local d = flatDistXZ(fromPos, pos)
+			if d <= bestDist then
+				bestDist = d
+				bestUnit = unit
+				bestPos = pos
 			end
 		end
 	end
@@ -308,21 +291,19 @@ local function findNearestUnitForMove(fromPos, maxRange, now)
 	return bestUnit, bestPos
 end
 
-local function findRiderForImmediateFire(fromPos, maxRange, now)
+local function findRiderForImmediateFire(fromPos, maxRange)
 	local candidates = collectUnits()
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
 	for _, unit in ipairs(candidates) do
-		if not isOnSkipCooldown(unit, now) then
-			local rider = getRiderPart(unit)
-			if rider then
-				local d = (fromPos - rider.Position).Magnitude
-				if d <= bestDist then
-					bestDist = d
-					bestUnit = unit
-					bestPos = rider.Position
-				end
+		local rider = getRiderPart(unit)
+		if rider then
+			local d = flatDistXZ(fromPos, rider.Position)
+			if d <= bestDist then
+				bestDist = d
+				bestUnit = unit
+				bestPos = rider.Position
 			end
 		end
 	end
@@ -613,7 +594,6 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 	lastQueueTriggerTime = now
 	isQueueSequenceRunning = true
 	pausedForQueue = true
-	table.clear(recentlyShotUnits)
 
 	local char = player.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -660,7 +640,6 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 			completed = true
 		until true
 
-		table.clear(recentlyShotUnits)
 		pausedForQueue = false
 		isQueueSequenceRunning = false
 		if completed then
@@ -715,8 +694,8 @@ local function buildUI()
 	gui.Parent = parentGui
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.new(0, 260, 0, 126)
-	frame.Position = UDim2.new(0, 20, 0.5, -63)
+	frame.Size = UDim2.new(0, 260, 0, 164)
+	frame.Position = UDim2.new(0, 20, 0.5, -82)
 	frame.BackgroundColor3 = Color3.fromRGB(22, 25, 32)
 	frame.BorderSizePixel = 0
 	frame.Parent = gui
@@ -795,6 +774,41 @@ local function buildUI()
 	upBtn.Parent = frame
 	Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 7)
 
+	local distDownBtn = Instance.new("TextButton")
+	distDownBtn.Size = UDim2.new(0, 44, 0, 32)
+	distDownBtn.Position = UDim2.new(0, 6, 0, 124)
+	distDownBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	distDownBtn.BorderSizePixel = 0
+	distDownBtn.Text = "-"
+	distDownBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	distDownBtn.Font = Enum.Font.GothamBold
+	distDownBtn.TextSize = 16
+	distDownBtn.Parent = frame
+	Instance.new("UICorner", distDownBtn).CornerRadius = UDim.new(0, 7)
+
+	local distLabel = Instance.new("TextLabel")
+	distLabel.Size = UDim2.new(0, 148, 0, 32)
+	distLabel.Position = UDim2.new(0, 56, 0, 124)
+	distLabel.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+	distLabel.BorderSizePixel = 0
+	distLabel.TextColor3 = Color3.fromRGB(230, 236, 245)
+	distLabel.Font = Enum.Font.GothamBold
+	distLabel.TextSize = 12
+	distLabel.Parent = frame
+	Instance.new("UICorner", distLabel).CornerRadius = UDim.new(0, 7)
+
+	local distUpBtn = Instance.new("TextButton")
+	distUpBtn.Size = UDim2.new(0, 44, 0, 32)
+	distUpBtn.Position = UDim2.new(1, -50, 0, 124)
+	distUpBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	distUpBtn.BorderSizePixel = 0
+	distUpBtn.Text = "+"
+	distUpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	distUpBtn.Font = Enum.Font.GothamBold
+	distUpBtn.TextSize = 16
+	distUpBtn.Parent = frame
+	Instance.new("UICorner", distUpBtn).CornerRadius = UDim.new(0, 7)
+
 	local function refresh()
 		fireBtn.Text = fireEnabled and "FIRE : ON" or "FIRE : OFF"
 		fireBtn.BackgroundColor3 = fireEnabled and Color3.fromRGB(36, 118, 84) or Color3.fromRGB(62, 66, 78)
@@ -809,6 +823,7 @@ local function buildUI()
 		pauseBtn.TextColor3 = isGlobalPaused and Color3.fromRGB(255, 248, 232) or Color3.fromRGB(210, 216, 228)
 
 		heightLabel.Text = string.format("HEIGHT : %.1f", FLOAT_HEIGHT)
+		distLabel.Text = string.format("DIST : %.1f", KEEP_DISTANCE)
 	end
 	refresh()
 
@@ -849,6 +864,16 @@ local function buildUI()
 
 	upBtn.MouseButton1Click:Connect(function()
 		FLOAT_HEIGHT = math.min(MAX_FLOAT_HEIGHT, FLOAT_HEIGHT + FLOAT_HEIGHT_STEP)
+		refresh()
+	end)
+
+	distDownBtn.MouseButton1Click:Connect(function()
+		KEEP_DISTANCE = math.max(MIN_KEEP_DISTANCE, KEEP_DISTANCE - KEEP_DISTANCE_STEP)
+		refresh()
+	end)
+
+	distUpBtn.MouseButton1Click:Connect(function()
+		KEEP_DISTANCE = math.min(MAX_KEEP_DISTANCE, KEEP_DISTANCE + KEEP_DISTANCE_STEP)
 		refresh()
 	end)
 
@@ -903,7 +928,7 @@ RunService.Stepped:Connect(function()
 	applyNoclip(char, true)
 end)
 
--- 浮遊移動ループ
+-- 浮遊移動ループ（一定距離キープ）
 RunService.Heartbeat:Connect(function(dt)
 	if destroyed then
 		return
@@ -924,7 +949,7 @@ RunService.Heartbeat:Connect(function(dt)
 		return
 	end
 
-	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE, now)
+	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE)
 	if not targetPos then
 		setMoveState(char, hum, root, false)
 		return
@@ -933,38 +958,40 @@ RunService.Heartbeat:Connect(function(dt)
 	setMoveState(char, hum, root, true)
 	ensureHoverConstraints(char, root)
 
-	local goalPos = Vector3.new(targetPos.X, targetPos.Y + FLOAT_HEIGHT, targetPos.Z)
-	local flatDist = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+	local flatVec = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
+	local flatDist = flatVec.Magnitude
+	local dirXZ = flatDist > 1e-4 and flatVec.Unit or Vector3.new(0, 0, 1)
 
-	if flatDist > STOP_DISTANCE then
-		local delta = goalPos - root.Position
-		local dist = delta.Magnitude
-		if dist > 0.05 then
-			local step = math.min(dist, MOVE_SPEED * dt)
-			local nextPos = root.Position + delta.Unit * step
-			local lookAtPos = Vector3.new(targetPos.X, nextPos.Y, targetPos.Z)
-			root.CFrame = CFrame.lookAt(nextPos, lookAtPos)
-			local pushVel = delta.Unit * math.min(dist * 3, MOVE_SPEED)
-			root.AssemblyLinearVelocity = pushVel
-			if moveLinearVelocity then
-				moveLinearVelocity.Enabled = true
-				moveLinearVelocity.VectorVelocity = pushVel
-			end
+	local desiredFlatDist = flatDist
+	if math.abs(flatDist - KEEP_DISTANCE) > KEEP_DISTANCE_TOLERANCE then
+		desiredFlatDist = KEEP_DISTANCE
+	end
+
+	local ringPosXZ = Vector3.new(targetPos.X, 0, targetPos.Z) + dirXZ * desiredFlatDist
+	local goalPos = Vector3.new(ringPosXZ.X, targetPos.Y + FLOAT_HEIGHT, ringPosXZ.Z)
+	local delta = goalPos - root.Position
+	local dist = delta.Magnitude
+
+	local lookAtPos = Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
+	if dist > 0.25 then
+		local step = math.min(dist, MOVE_SPEED * dt)
+		local nextPos = root.Position + delta.Unit * step
+		root.CFrame = CFrame.lookAt(nextPos, Vector3.new(targetPos.X, nextPos.Y, targetPos.Z))
+		local pushVel = delta.Unit * math.min(dist * 3, MOVE_SPEED)
+		root.AssemblyLinearVelocity = pushVel
+		if moveLinearVelocity then
+			moveLinearVelocity.Enabled = true
+			moveLinearVelocity.VectorVelocity = pushVel
 		end
 	else
-		local lookAtPos = Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
 		root.CFrame = CFrame.lookAt(root.Position, lookAtPos)
 		if moveLinearVelocity then
-			if flatDist < HOVER_STOP_DISTANCE * 0.5 then
-				moveLinearVelocity.VectorVelocity = moveLinearVelocity.VectorVelocity * 0.5
-			else
-				moveLinearVelocity.VectorVelocity = Vector3.zero
-			end
+			moveLinearVelocity.VectorVelocity = moveLinearVelocity.VectorVelocity * 0.5
 		end
 	end
 end)
 
--- 射撃ループ（GravityGun -> XShotgun -> GravityGun → 2秒スキップ）
+-- 射撃ループ（GravityGun -> XShotgun -> GravityGun：倒すまで近くの個体を優先）
 task.spawn(function()
 	while not destroyed do
 		task.wait(FIRE_INTERVAL)
@@ -980,7 +1007,7 @@ task.spawn(function()
 		end
 
 		local now = os.clock()
-		local unit, riderPos = findRiderForImmediateFire(root.Position, FIRE_DETECT_RANGE, now)
+		local unit, riderPos = findRiderForImmediateFire(root.Position, FIRE_DETECT_RANGE)
 		if unit and riderPos then
 			isComboFiring = true
 
@@ -996,7 +1023,7 @@ task.spawn(function()
 				firedPrimary = fireGravityGunAtPos(root, riderPos)
 			end
 
-			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射
+			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射（直前に生存再確認）
 			if firedPrimary and waitIfActive(SECONDARY_EQUIP_DELAY) then
 				if isEnemyAlive(unit) then
 					char = player.Character
@@ -1018,11 +1045,7 @@ task.spawn(function()
 				end
 			end
 
-			if firedPrimary then
-				recentlyShotUnits[unit] = os.clock()
-			end
 			isComboFiring = false
 		end
 	end
 end)
-
