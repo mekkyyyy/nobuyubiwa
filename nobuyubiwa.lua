@@ -13,6 +13,9 @@ local FIRE_INTERVAL = 0.25
 local FIRE_DETECT_RANGE = math.huge
 local DEFAULT_FIRE_ENABLED = true
 
+-- ▼ ターゲット除外設定（Yubiwa2 を開始から30秒間スキップ）
+local YUBIWA2_IGNORE_DURATION = 30.0
+
 -- ▼ 近距離・自分座標撃ち設定（ファーム開始50秒後に有効化）
 local SELF_FIRE_ENABLE_DELAY = 50.0 -- 有効になるまでの秒数
 local SELF_FIRE_DISTANCE = 15.0     -- この距離以内に敵がいるときに自分の足元(真下)へ撃つ
@@ -237,11 +240,32 @@ local function isEnemyAlive(enemy)
 	return getUnitMovePos(enemy) ~= nil
 end
 
+local function isYubiwa2Ignored(unit, now)
+	if not unit then
+		return false
+	end
+	if (now - farmStartTime) >= YUBIWA2_IGNORE_DURATION then
+		return false
+	end
+	local lowerName = string.lower(unit.Name)
+	return lowerName == "yubiwa2"
+end
+
+local function isUnitTargetable(unit, now)
+	if not isEnemyAlive(unit) then
+		return false
+	end
+	if isYubiwa2Ignored(unit, now) then
+		return false
+	end
+	return true
+end
+
 local function flatDistXZ(a, b)
 	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
-local function collectUnits()
+local function collectUnits(now)
 	local results = {}
 	local arenas = Workspace:FindFirstChild("Arenas")
 	if arenas then
@@ -249,7 +273,7 @@ local function collectUnits()
 			local units = arena:FindFirstChild("YubiwaUnits")
 			if units then
 				for _, unit in ipairs(units:GetChildren()) do
-					if isEnemyAlive(unit) then
+					if isUnitTargetable(unit, now) then
 						table.insert(results, unit)
 					end
 				end
@@ -261,7 +285,7 @@ local function collectUnits()
 		for _, desc in ipairs(Workspace:GetDescendants()) do
 			if desc.Name == "Yubiwa_Rider" and desc:IsA("BasePart") then
 				local unit = desc.Parent
-				if unit and isEnemyAlive(unit) then
+				if unit and isUnitTargetable(unit, now) then
 					table.insert(results, unit)
 				end
 			end
@@ -271,8 +295,8 @@ local function collectUnits()
 	return results
 end
 
-local function findNearestUnitForMove(fromPos, maxRange)
-	local candidates = collectUnits()
+local function findNearestUnitForMove(fromPos, maxRange, now)
+	local candidates = collectUnits(now)
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
@@ -291,8 +315,8 @@ local function findNearestUnitForMove(fromPos, maxRange)
 	return bestUnit, bestPos
 end
 
-local function findRiderForImmediateFire(fromPos, maxRange)
-	local candidates = collectUnits()
+local function findRiderForImmediateFire(fromPos, maxRange, now)
+	local candidates = collectUnits(now)
 	local bestUnit, bestPos = nil, nil
 	local bestDist = maxRange or math.huge
 
@@ -643,8 +667,8 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 		pausedForQueue = false
 		isQueueSequenceRunning = false
 		if completed then
-			farmStartTime = os.clock() -- 再開時に50秒タイマーをリセット
-			print("[Queue] ゆびわファーム再開！（50秒後に近距離・自分座標撃ちを有効化）")
+			farmStartTime = os.clock() -- 再開時にタイマーをリセット
+			print("[Queue] ゆびわファーム再開！（30秒間 Yubiwa2 スキップ／50秒後に近距離・自分座標撃ちを有効化）")
 		else
 			print("[Queue] 一時停止／終了のため再戦シーケンスを中断しました")
 		end
@@ -949,7 +973,7 @@ RunService.Heartbeat:Connect(function(dt)
 		return
 	end
 
-	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE)
+	local _, targetPos = findNearestUnitForMove(root.Position, MOVE_DETECT_RANGE, now)
 	if not targetPos then
 		setMoveState(char, hum, root, false)
 		return
@@ -1007,7 +1031,7 @@ task.spawn(function()
 		end
 
 		local now = os.clock()
-		local unit, riderPos = findRiderForImmediateFire(root.Position, FIRE_DETECT_RANGE)
+		local unit, riderPos = findRiderForImmediateFire(root.Position, FIRE_DETECT_RANGE, now)
 		if unit and riderPos then
 			isComboFiring = true
 
@@ -1023,9 +1047,9 @@ task.spawn(function()
 				firedPrimary = fireGravityGunAtPos(root, riderPos)
 			end
 
-			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射（直前に生存再確認）
+			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射（直前に生存・除外再確認）
 			if firedPrimary and waitIfActive(SECONDARY_EQUIP_DELAY) then
-				if isEnemyAlive(unit) then
+				if isUnitTargetable(unit, os.clock()) then
 					char = player.Character
 					hum = char and char:FindFirstChildOfClass("Humanoid")
 					root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1049,3 +1073,4 @@ task.spawn(function()
 		end
 	end
 end)
+
