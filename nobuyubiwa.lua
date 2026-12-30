@@ -14,7 +14,7 @@ local FIRE_DETECT_RANGE = math.huge
 local DEFAULT_FIRE_ENABLED = true
 
 -- ▼ 再ターゲット設定（1回撃ったら即次へ、6秒後に候補復活）
-local SHOT_SKIP_DURATION = 6.0
+local SHOT_SKIP_DURATION = 2.0
 
 -- ▼ 武器連携設定（GravityGun -> XShotgun -> GravityGun）
 local PRIMARY_WEAPON_NAME = "GravityGun"
