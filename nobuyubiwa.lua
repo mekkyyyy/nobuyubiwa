@@ -13,7 +13,11 @@ local FIRE_INTERVAL = 0.25
 local FIRE_DETECT_RANGE = math.huge
 local DEFAULT_FIRE_ENABLED = true
 
--- ▼ 再ターゲット設定（1回撃ったら即次へ、6秒後に候補復活）
+-- ▼ 近距離・自分座標撃ち設定（ファーム開始50秒後に有効化）
+local SELF_FIRE_ENABLE_DELAY = 50.0 -- 有効になるまでの秒数
+local SELF_FIRE_DISTANCE = 15.0     -- この距離以内に敵がいるときに自分の足元(真下)へ撃つ
+
+-- ▼ 再ターゲット設定（1回撃ったら即次へ、2秒後に候補復活）
 local SHOT_SKIP_DURATION = 2.0
 
 -- ▼ 武器連携設定（GravityGun -> XShotgun -> GravityGun）
@@ -58,6 +62,7 @@ local isQueueSequenceRunning = false
 local lastQueueTriggerTime = 0
 local lastEquipTime = 0
 local isComboFiring = false -- 持ち替え〜XShotgun発射中にHeartbeatが装備を奪わないためのロック
+local farmStartTime = os.clock() -- ファーム開始時刻
 
 local isNoclipActive = false
 local savedCanCollide = {}
@@ -325,24 +330,27 @@ local function findRiderForImmediateFire(fromPos, maxRange, now)
 	return bestUnit, bestPos
 end
 
-local function fireGravityGunAtPos(root, targetPos)
+local function fireGravityGunAtDir(dir)
 	local remotes = getRemotesFolder()
 	local weaponFire = remotes and remotes:FindFirstChild("WeaponFire")
 	if not weaponFire or not weaponFire:IsA("RemoteEvent") then
 		return false
 	end
 
+	return pcall(function()
+		weaponFire:FireServer({
+			[1] = dir,
+		})
+	end)
+end
+
+local function fireGravityGunAtPos(root, targetPos)
 	local aimPos = targetPos + Vector3.new(0, AIM_Y_OFFSET, 0)
 	local diff = aimPos - root.Position
 	if diff.Magnitude < 1e-4 then
 		return false
 	end
-
-	return pcall(function()
-		weaponFire:FireServer({
-			[1] = diff.Unit,
-		})
-	end)
+	return fireGravityGunAtDir(diff.Unit)
 end
 
 -- ▼ XShotgun 射撃（提示された outgoing 形式に準拠）
@@ -365,7 +373,7 @@ local function fireXShotgunAtUnit(root, unit)
 	end
 
 	local dir = diff.Unit
-	local normal = -dir -- プレイヤー側へ向く簡易法線ベクトル
+	local normal = -dir
 	local localPos = hitPart.CFrame:PointToObjectSpace(hitPos)
 
 	return pcall(function()
@@ -656,7 +664,8 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 		pausedForQueue = false
 		isQueueSequenceRunning = false
 		if completed then
-			print("[Queue] ゆびわファーム再開！")
+			farmStartTime = os.clock() -- 再開時に50秒タイマーをリセット
+			print("[Queue] ゆびわファーム再開！（50秒後に近距離・自分座標撃ちを有効化）")
 		else
 			print("[Queue] 一時停止／終了のため再戦シーケンスを中断しました")
 		end
@@ -955,7 +964,7 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 end)
 
--- 射撃ループ（GravityGun -> XShotgun -> GravityGun → 6秒スキップ）
+-- 射撃ループ（GravityGun -> XShotgun -> GravityGun → 2秒スキップ）
 task.spawn(function()
 	while not destroyed do
 		task.wait(FIRE_INTERVAL)
@@ -975,9 +984,17 @@ task.spawn(function()
 		if unit and riderPos then
 			isComboFiring = true
 
-			-- 1. GravityGun を装備して発射
+			-- 1. GravityGun を装備して発射（50秒経過後 ＆ 近距離なら自分の足元=真下へ撃つ）
 			equipWeapon(char, hum, PRIMARY_WEAPON_NAME, Enum.KeyCode.One)
-			local firedPrimary = fireGravityGunAtPos(root, riderPos)
+			local distToRider = (root.Position - riderPos).Magnitude
+			local selfFireReady = (now - farmStartTime) >= SELF_FIRE_ENABLE_DELAY
+			local firedPrimary
+
+			if selfFireReady and distToRider <= SELF_FIRE_DISTANCE then
+				firedPrimary = fireGravityGunAtDir(Vector3.new(0, -1, 0))
+			else
+				firedPrimary = fireGravityGunAtPos(root, riderPos)
+			end
 
 			-- 2. XShotgun (2キー) に切り替えて同じ Yubiwa を発射
 			if firedPrimary and waitIfActive(SECONDARY_EQUIP_DELAY) then
